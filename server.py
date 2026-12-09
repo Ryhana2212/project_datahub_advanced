@@ -72,7 +72,7 @@ app.add_middleware(
     secret_key=SESSION_SECRET,
     max_age=SESSION_MAX_AGE,
     same_site="lax",
-    https_only=False,  # set to True once the site is served over HTTPS
+    https_only=True,  # set to True once the site is served over HTTPS
 )
 
 
