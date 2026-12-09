@@ -12,7 +12,7 @@
 
 <body>
   <div class="app-shell">
-    <aside class="sidebar" aria-label="App information">
+    <aside class="sidebar" id="sidebar" aria-label="App information">
       <a class="brand" href="#" aria-label="Mindspace home">
         <span class="brand-mark" aria-hidden="true">m</span>
         <span>mindspace<span class="brand-dot">.</span></span>
@@ -31,16 +31,23 @@
         <p>Thoughtful answers for curious minds.</p>
       </div>
     </aside>
+    <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
 
     <main class="workspace">
       <header class="topbar">
-        <div class="topic-label"><span class="topic-icon" aria-hidden="true">✳</span><span>PSYCHOLOGY TUTOR</span></div>
+        <button class="icon-button" id="sidebar-toggle" type="button" aria-label="Show or hide conversations"
+          aria-controls="sidebar" aria-expanded="true" title="Show or hide conversations">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 6h16M4 12h16M4 18h16" />
+          </svg>
+        </button>
+        <div class="topic-label"><span class="topic-icon" aria-hidden="true">✳</span><span class="topic-text">PSYCHOLOGY TUTOR</span></div>
         <button class="clear-button" id="clear-button" type="button" aria-label="Clear conversation"
           title="Clear conversation">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3" />
           </svg>
-          <span>New chat</span>
+          <span class="new-chat-text">New chat</span>
         </button>
         <div class="account" id="account" hidden>
           <span id="user-email"></span>

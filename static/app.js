@@ -274,6 +274,7 @@ async function loadConversation(id) {
     }
     const data = await response.json();
     renderConversation(data.conversation_id, data.messages);
+    closeDrawer();
   } catch {
     setError("Could not open that conversation.");
   }
@@ -445,6 +446,59 @@ logoutButton.addEventListener("click", async () => {
     showAuth();
   }
 });
+
+// ---------- Sidebar: collapses on desktop, slides out as a drawer on phones ----------
+
+const appShell = document.querySelector(".app-shell");
+const sidebarToggle = document.querySelector("#sidebar-toggle");
+const sidebarBackdrop = document.querySelector("#sidebar-backdrop");
+const phoneQuery = window.matchMedia("(max-width: 760px)");
+
+function isPhone() {
+  return phoneQuery.matches;
+}
+
+function sidebarIsOpen() {
+  return isPhone()
+    ? appShell.classList.contains("drawer-open")
+    : !appShell.classList.contains("sidebar-collapsed");
+}
+
+function setSidebarOpen(open) {
+  if (isPhone()) {
+    appShell.classList.toggle("drawer-open", open);
+  } else {
+    appShell.classList.toggle("sidebar-collapsed", !open);
+    try {
+      localStorage.setItem("sidebarOpen", String(open));
+    } catch {
+      // Storage may be blocked; the sidebar just won't remember its state.
+    }
+  }
+  sidebarToggle.setAttribute("aria-expanded", String(open));
+}
+
+function closeDrawer() {
+  if (isPhone()) setSidebarOpen(false);
+}
+
+function restoreSidebar() {
+  // Called on load and when the screen crosses the phone breakpoint.
+  appShell.classList.remove("drawer-open");
+  let open = true;
+  try {
+    open = localStorage.getItem("sidebarOpen") !== "false";
+  } catch {
+    // Use the default if storage can't be read.
+  }
+  appShell.classList.toggle("sidebar-collapsed", !open);
+  sidebarToggle.setAttribute("aria-expanded", String(isPhone() ? false : open));
+}
+
+sidebarToggle.addEventListener("click", () => setSidebarOpen(!sidebarIsOpen()));
+sidebarBackdrop.addEventListener("click", closeDrawer);
+phoneQuery.addEventListener("change", restoreSidebar);
+restoreSidebar();
 
 checkSession();
 
