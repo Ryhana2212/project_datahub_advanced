@@ -200,7 +200,7 @@ def summarize_messages(current: str, turns: List[Turn], user_id: int) -> str:
     )
     response = client.chat.completions.create(
         model=MODEL,
-        max_tokens=600,
+        max_tokens=800,
         messages=[{"role": "user", "content": prompt}],
     )
     record_usage(user_id, response)
