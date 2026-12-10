@@ -1,0 +1,28 @@
+[
+  {
+    "topic": "classical conditioning",
+    "question": "In Pavlov's experiment, what was the unconditioned stimulus?",
+    "options": ["The bell", "The food", "The salivation", "The experimenter"],
+    "answer_index": 1,
+    "explanation": "Food naturally caused salivation, so it was the unconditioned stimulus. The bell became the conditioned stimulus."
+  },
+  {
+    "topic": "operant conditioning",
+    "question": "A rat presses a lever, receives food, and then presses the lever more often. What is the food an example of?",
+    "options": ["Punishment", "Reinforcement", "Classical pairing", "Extinction"],
+    "answer_index": 1,
+    "explanation": "The food followed the behavior and made it more likely, so it is a reinforcer."
+  },
+  {
+    "topic": "operant conditioning",
+    "question": "Which of these is an example of negative reinforcement?",
+    "options": [
+      "A child gets a toy for cleaning up",
+      "A driver fastens a seat belt to stop the warning chime",
+      "A student is scolded for talking in class",
+      "A dog barks to get attention"
+    ],
+    "answer_index": 1,
+    "explanation": "Negative reinforcement removes something unpleasant. Stopping the chime makes fastening the seat belt more likely."
+  }
+]

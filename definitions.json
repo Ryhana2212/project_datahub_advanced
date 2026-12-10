@@ -1,0 +1,17 @@
+{
+  "classical conditioning": {
+    "definition": "Learning that two stimuli occur together, so a neutral stimulus comes to trigger a response that a meaningful stimulus once caused on its own.",
+    "researcher": "Ivan Pavlov"
+  },
+  "operant conditioning": {
+    "definition": "Learning in which a behavior becomes more or less likely depending on its consequences. Reinforcement makes a behavior more likely, and punishment makes it less likely.",
+    "researcher": "B. F. Skinner"
+  },
+  "reinforcement": {
+    "definition": "A consequence that makes the behavior before it more likely to happen again."
+  },
+  "conditioned taste aversion": {
+    "definition": "A learned avoidance of a food after becoming sick from it, even when the food did not cause the illness.",
+    "researcher": "John Garcia"
+  }
+}

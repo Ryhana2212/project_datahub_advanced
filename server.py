@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import random
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -49,6 +50,8 @@ client = OpenAI(
 
 template = (BASE_DIR / "prompts" / "tutor.md").read_text(encoding="utf-8")
 glossary = json.loads((BASE_DIR / "glossary.json").read_text(encoding="utf-8"))
+definitions = json.loads((BASE_DIR / "definitions.json").read_text(encoding="utf-8"))
+quizzes = json.loads((BASE_DIR / "quizzes.json").read_text(encoding="utf-8"))
 
 init_db()
 
@@ -396,6 +399,36 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "define_term",
+            "description": (
+                "Get the vetted English definition of a psychology term. "
+                "Use it before defining a term yourself."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"term": {"type": "string"}},
+                "required": ["term"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "make_quiz",
+            "description": (
+                "Get a multiple-choice practice question on a topic. Returns the question, "
+                "the options, and the answer, which must stay hidden until the learner answers."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"topic": {"type": "string"}},
+                "required": ["topic"],
+            },
+        },
+    },
 ]
 
 
@@ -425,6 +458,31 @@ def run_tool(name: str, args: dict, user_id: int) -> str:
                 .all()
             )
         return json.dumps({"questions": [r[0][:300] for r in reversed(rows)]})
+
+    if name == "define_term":
+        term = str(args.get("term", "")).strip().lower()
+        entry = next((v for k, v in definitions.items() if k.lower() == term), None)
+        if entry is None:
+            return json.dumps({
+                "term": term,
+                "found": False,
+                "note": "Not in the vetted list. Explain it yourself and say it is not from the vetted list.",
+            })
+        return json.dumps({"term": term, "found": True, **entry})
+
+    if name == "make_quiz":
+        topic = str(args.get("topic", "")).strip().lower()
+        matches = [q for q in quizzes if topic and topic in q["topic"].lower()]
+        if not matches:
+            return json.dumps({"found": False, "note": "No practice questions for this topic yet."})
+        q = random.choice(matches)
+        return json.dumps({
+            "found": True,
+            "question": q["question"],
+            "options": q["options"],
+            "answer_index": q["answer_index"],
+            "explanation": q["explanation"],
+        })
 
     return json.dumps({"error": f"Unknown tool: {name}"})
 
