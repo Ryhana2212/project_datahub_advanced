@@ -31,6 +31,7 @@ MAX_SUMMARY_CHARS = 3000
 MAX_SUMMARY_WORDS = 250
 MAX_HISTORY_MESSAGES = 4
 MAX_UNSUMMARIZED_MESSAGES = 8       # older messages are folded into the summary once more than this are unfolded
+MAX_AGENT_STEPS = 4                 # model calls allowed for one question, including tool steps
 SESSION_SECRET = os.getenv("SESSION_SECRET")
 SESSION_MAX_AGE = 60 * 60 * 24 * 14  # two weeks
 LOGIN_MAX_FAILURES = 6              # per email address
@@ -302,7 +303,7 @@ def build_system_prompt(summary: str, message: str, history: List[Turn]) -> str:
 
 
 def generate_answer_details(question: str, history: List[Turn], user_id: int, summary: str = "") -> dict:
-    """Call the model and return the reply plus token counts and finish_reason."""
+    """Call the model once, without tools, and return the reply plus token counts and finish_reason."""
     messages = [{"role": "system", "content": build_system_prompt(summary, question, history)}]
     messages += [
         {"role": turn.role, "content": turn.content[:MAX_QUESTION_CHARS]}
@@ -329,6 +330,159 @@ def generate_answer_details(question: str, history: List[Turn], user_id: int, su
 def generate_answer(question: str, history: List[Turn], user_id: int, summary: str = "") -> tuple[str, int]:
     details = generate_answer_details(question, history, user_id, summary)
     return details["answer"], details["total_tokens"]
+
+
+# ---------- Tools for the agent ----------
+
+SMALL_TALK_REPLIES = {
+    "greeting": {
+        "en": "Hi! What psychology topic would you like to explore?",
+        "ar": "مرحباً! ما موضوع علم النفس الذي تود استكشافه؟",
+    },
+    "thanks": {
+        "en": "You're welcome! Would you like to explore another topic?",
+        "ar": "على الرحب والسعة! هل تود استكشاف موضوع آخر؟",
+    },
+    "how_are_you": {
+        "en": "I'm doing well, thanks for asking! What psychology topic would you like to explore?",
+        "ar": "أنا بخير، شكراً لسؤالك! ما موضوع علم النفس الذي تود استكشافه؟",
+    },
+    "about_tutor": {
+        "en": "I'm a psychology tutor. I can explain concepts, theories, and research in English or Arabic. What would you like to learn about?",
+        "ar": "أنا معلم لعلم النفس. أستطيع شرح المفاهيم والنظريات والأبحاث بالإنجليزية أو العربية. ما الذي تود تعلمه؟",
+    },
+}
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "small_talk_reply",
+            "description": (
+                "Use for greetings, thanks, 'how are you', or questions about what you can do. "
+                "Works in English or Arabic. Decide by meaning, not by exact words. "
+                "Returns the reply to send to the learner."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": list(SMALL_TALK_REPLIES.keys())},
+                    "language": {"type": "string", "enum": ["en", "ar"]},
+                },
+                "required": ["kind", "language"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_glossary",
+            "description": "Get the Arabic rendering of an English psychology term from the glossary.",
+            "parameters": {
+                "type": "object",
+                "properties": {"term": {"type": "string"}},
+                "required": ["term"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_past_questions",
+            "description": "List the learner's earlier questions across all their conversations, oldest first.",
+            "parameters": {
+                "type": "object",
+                "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 20}},
+            },
+        },
+    },
+]
+
+
+def run_tool(name: str, args: dict, user_id: int) -> str:
+    if name == "small_talk_reply":
+        kind = str(args.get("kind", ""))
+        language = "ar" if args.get("language") == "ar" else "en"
+        reply = SMALL_TALK_REPLIES.get(kind)
+        if reply is None:
+            return json.dumps({"error": f"Unknown kind: {kind}"})
+        return reply[language]
+
+    if name == "lookup_glossary":
+        term = str(args.get("term", "")).strip().lower()
+        arabic = next((ar for en, ar in glossary.items() if en.lower() == term), None)
+        return json.dumps({"term": term, "arabic": arabic})
+
+    if name == "list_past_questions":
+        limit = min(max(int(args.get("limit", 10)), 1), 20)
+        with DBSession(engine) as db:
+            rows = (
+                db.query(Message.content)
+                .join(Conversation, Conversation.id == Message.conversation_id)
+                .filter(Conversation.user_id == user_id, Message.role == "user")  # only this learner's data
+                .order_by(Message.id.desc())
+                .limit(limit)
+                .all()
+            )
+        return json.dumps({"questions": [r[0][:300] for r in reversed(rows)]})
+
+    return json.dumps({"error": f"Unknown tool: {name}"})
+
+
+def run_agent(message: str, history: List[Turn], user_id: int, summary: str = "") -> dict:
+    """Let the model answer directly or call tools, up to MAX_AGENT_STEPS model calls."""
+    messages = [{"role": "system", "content": build_system_prompt(summary, message, history)}]
+    messages += [{"role": t.role, "content": t.content[:MAX_QUESTION_CHARS]} for t in history]
+    messages.append({"role": "user", "content": message})
+    total_tokens = 0
+
+    for _ in range(MAX_AGENT_STEPS):
+        # Stop before another model call if the learner has used up today's tokens.
+        if tokens_used_today(user_id) >= TOKEN_LIMIT_PER_DAY:
+            return {
+                "answer": "You've used today's token limit. Please try again tomorrow.",
+                "tokens": total_tokens,
+                "truncated": False,
+            }
+
+        response = client.chat.completions.create(
+            model=MODEL,
+            max_tokens=1500,
+            messages=messages,
+            tools=TOOLS,
+        )
+        record_usage(user_id, response)
+        usage = getattr(response, "usage", None)
+        total_tokens += int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
+
+        choice = response.choices[0]
+        msg = choice.message
+        if not msg.tool_calls:
+            return {
+                "answer": msg.content or "",
+                "tokens": total_tokens,
+                "truncated": choice.finish_reason == "length",
+            }
+
+        messages.append(msg.model_dump(exclude_none=True))
+        for call in msg.tool_calls:
+            try:
+                args = json.loads(call.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            result = run_tool(call.function.name, args, user_id)
+
+            # A small-talk reply is already final text, so return it without another model call.
+            if call.function.name == "small_talk_reply" and not result.startswith("{"):
+                return {"answer": result, "tokens": total_tokens, "truncated": False}
+
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+
+    return {
+        "answer": "I couldn't finish answering that. Could you ask a narrower question?",
+        "tokens": total_tokens,
+        "truncated": False,
+    }
 
 
 # ---------- Accounts ----------
@@ -507,52 +661,6 @@ def delete_conversation(conversation_id: int, user_id: int = Depends(current_use
     return {"ok": True}
 
 
-# ---------- Greetings (answered without the AI, so they cost no tokens) ----------
-
-GREETINGS = {"hi", "hello", "hey", "hiya", "good morning", "good evening", "مرحبا", "مرحباً", "اهلا", "أهلا", "أهلاً", "هلا", "السلام عليكم"}
-THANKS = {"thanks", "thank you", "thx", "شكرا", "شكراً", "شكرًا"}
-CANNED_REPLIES = {
-    "greeting": {
-        "en": "Hi! What psychology topic would you like to explore?",
-        "ar": "مرحباً! ما موضوع علم النفس الذي تود استكشافه؟",
-    },
-    "thanks": {
-        "en": "You're welcome! Would you like to explore another topic?",
-        "ar": "على الرحب والسعة! هل تود استكشاف موضوع آخر؟",
-    },
-}
-
-
-HOW_ARE_YOU = {"how are you", "how are you doing", "how r u", "whats up", "what's up", "كيف حالك", "كيفك", "شلونك"}
-ABOUT_TUTOR = {"who are you", "what can you do", "what do you do", "help"}
-SMALLTALK_REPLIES = {
-    "how": {
-        "en": "I'm doing well, thanks for asking! What psychology topic would you like to explore?",
-        "ar": "أنا بخير، شكراً لسؤالك! ما موضوع علم النفس الذي تود استكشافه؟",
-    },
-    "about": {
-        "en": "I'm a psychology tutor. I can explain concepts, theories, and research in English or Arabic. What would you like to learn about?",
-        "ar": "أنا معلم لعلم النفس. أستطيع شرح المفاهيم والنظريات والأبحاث بالإنجليزية أو العربية. ما الذي تود تعلمه؟",
-    },
-}
-
-
-def canned_reply(message: str) -> Optional[str]:
-    text = message.strip().lower().strip("!.?،؟ ")
-    if len(text) > 30:
-        return None
-    lang = "ar" if any("\u0600" <= ch <= "\u06ff" for ch in text) else "en"
-    if text in GREETINGS:
-        return CANNED_REPLIES["greeting"][lang]
-    if text in THANKS:
-        return CANNED_REPLIES["thanks"][lang]
-    if text in HOW_ARE_YOU:
-        return SMALLTALK_REPLIES["how"][lang]
-    if text in ABOUT_TUTOR:
-        return SMALLTALK_REPLIES["about"][lang]
-    return None
-
-
 # ---------- Tutor (login required) ----------
 
 @app.post("/ask")
@@ -582,11 +690,9 @@ def api_chat(req: ChatRequest, background_tasks: BackgroundTasks,
             status_code=422,
             content={"error": f"Please keep your question under {MAX_QUESTION_CHARS} characters."},
         )
-    canned = canned_reply(message)
-    if canned is None:
-        blocked = token_limit_response(user_id)
-        if blocked:
-            return blocked
+    blocked = token_limit_response(user_id)
+    if blocked:
+        return blocked
 
     # Read the conversation and its history first. Keep the database work short
     # so it isn't open while the model is being called.
@@ -598,25 +704,21 @@ def api_chat(req: ChatRequest, background_tasks: BackgroundTasks,
                 return JSONResponse(status_code=404, content={"error": "Conversation not found."})
             conversation_id = conversation.id
 
-    truncated = False
-    if canned is not None:
-        reply = canned
-        reply_tokens = 0
-    else:
-        try:
-            summary, history = (
-                load_context(conversation_id, user_id) if conversation_id is not None else ("", [])
-            )
-            details = generate_answer_details(message, history, user_id, summary)
-            reply = details["answer"]
-            reply_tokens = details["total_tokens"]
-            truncated = details["finish_reason"] == "length"
-        except Exception:
-            logger.exception("OpenRouter chat request failed")
-            return JSONResponse(
-                status_code=502,
-                content={"error": "The AI service request failed. Check the server configuration and logs."},
-            )
+    try:
+        summary, history = (
+            load_context(conversation_id, user_id) if conversation_id is not None else ("", [])
+        )
+        result = run_agent(message, history, user_id, summary)
+    except Exception:
+        logger.exception("OpenRouter chat request failed")
+        return JSONResponse(
+            status_code=502,
+            content={"error": "The AI service request failed. Check the server configuration and logs."},
+        )
+
+    reply = result["answer"]
+    reply_tokens = result["tokens"]
+    truncated = result["truncated"]
 
     # Save both sides only after a successful reply, so a failed request leaves no partial record.
     with DBSession(engine) as db:
