@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import random
+import re
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -487,8 +488,31 @@ def run_tool(name: str, args: dict, user_id: int) -> str:
     return json.dumps({"error": f"Unknown tool: {name}"})
 
 
+GREETING_PATTERNS = {
+    "greeting": {"hi", "hello", "hey", "good morning", "good evening", "مرحبا", "اهلا", "أهلا", "السلام عليكم"},
+    "thanks": {"thanks", "thank you", "thx", "شكرا"},
+    "how_are_you": {"how are you", "how are you doing", "how r u", "كيف حالك", "كيفك"},
+}
+
+
+def quick_small_talk(message: str) -> Optional[str]:
+    # Only a short message that is exactly a greeting gets a canned reply, so questions are never caught here.
+    text = re.sub(r"[^\w\s]", "", message).strip().lower()
+    if len(text) > 40:
+        return None
+    kind = next((k for k, phrases in GREETING_PATTERNS.items() if text in phrases), None)
+    if kind is None:
+        return None
+    language = "ar" if re.search(r"[\u0600-\u06FF]", message) else "en"
+    return SMALL_TALK_REPLIES[kind][language]
+
+
 def run_agent(message: str, history: List[Turn], user_id: int, summary: str = "") -> dict:
     """Let the model answer directly or call tools, up to MAX_AGENT_STEPS model calls."""
+    canned = quick_small_talk(message)
+    if canned is not None:
+        # A plain greeting needs no model call, so it costs no tokens.
+        return {"answer": canned, "tokens": 0, "truncated": False}
     messages = [{"role": "system", "content": build_system_prompt(summary, message, history)}]
     messages += [{"role": t.role, "content": t.content[:MAX_QUESTION_CHARS]} for t in history]
     messages.append({"role": "user", "content": message})
