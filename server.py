@@ -1,12 +1,13 @@
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -24,6 +25,7 @@ load_dotenv()
 
 BASE_DIR = Path(__file__).parent
 MODEL = os.getenv("MODEL", "anthropic/claude-haiku-5.5")
+SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", MODEL)  # can be a cheaper model
 MAX_QUESTION_CHARS = 2000
 MAX_SUMMARY_CHARS = 3000
 MAX_SUMMARY_WORDS = 250
@@ -199,16 +201,66 @@ def summarize_messages(current: str, turns: List[Turn], user_id: int) -> str:
         words=MAX_SUMMARY_WORDS,
     )
     response = client.chat.completions.create(
-        model=MODEL,
-        max_tokens=800,
+        model=SUMMARY_MODEL,
+        max_tokens=600,
         messages=[{"role": "user", "content": prompt}],
     )
     record_usage(user_id, response)
     return (response.choices[0].message.content or "").strip()[:MAX_SUMMARY_CHARS]
 
 
+# Summaries run in the background. One lock per conversation stops two
+# summaries for the same conversation from running at once (single worker only).
+_summary_locks: dict[int, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _lock_for(conversation_id: int) -> threading.Lock:
+    with _locks_guard:
+        return _summary_locks.setdefault(conversation_id, threading.Lock())
+
+
+def fold_summary(conversation_id: int, user_id: int) -> None:
+    lock = _lock_for(conversation_id)
+    if not lock.acquire(blocking=False):
+        return  # a summary is already running for this conversation
+    try:
+        with DBSession(engine) as db:
+            conversation = db.get(Conversation, conversation_id)
+            summary = conversation.summary or ""
+            pending = (
+                db.query(Message)
+                .filter(
+                    Message.conversation_id == conversation_id,
+                    Message.id > conversation.summarized_through,
+                )
+                .order_by(Message.id)
+                .all()
+            )
+            ids = [m.id for m in pending]
+            turns = [Turn(role=m.role, content=m.content) for m in pending]
+
+        # Only fold once enough messages have built up.
+        if len(turns) <= MAX_UNSUMMARIZED_MESSAGES:
+            return
+        split = len(turns) - MAX_HISTORY_MESSAGES
+
+        new_summary = summarize_messages(summary, turns[:split], user_id)
+
+        with DBSession(engine) as db:
+            conversation = db.get(Conversation, conversation_id)
+            conversation.summary = new_summary
+            conversation.summarized_through = ids[split - 1]
+            db.commit()
+    except Exception:
+        # Nothing is marked as summarized, so the next message retries.
+        logger.exception("Could not update the conversation summary")
+    finally:
+        lock.release()
+
+
 def load_context(conversation_id: int, user_id: int) -> tuple[str, List[Turn]]:
-    """Return (summary, recent turns). Folds older turns into the summary when enough have built up."""
+    """Return (summary, unsummarized turns). Reads only; summarizing happens in the background."""
     with DBSession(engine) as db:
         conversation = db.get(Conversation, conversation_id)
         summary = conversation.summary or ""
@@ -221,26 +273,9 @@ def load_context(conversation_id: int, user_id: int) -> tuple[str, List[Turn]]:
             .order_by(Message.id)
             .all()
         )
-        ids = [m.id for m in pending]
         turns = [Turn(role=m.role, content=m.content) for m in pending]
+    return summary, turns
 
-    if len(turns) > MAX_UNSUMMARIZED_MESSAGES:
-        split = len(turns) - MAX_HISTORY_MESSAGES
-        try:
-            new_summary = summarize_messages(summary, turns[:split], user_id)
-        except Exception:
-            # If summarizing fails, keep the chat working with the recent turns only.
-            logger.exception("Could not update the conversation summary")
-        else:
-            with DBSession(engine) as db:
-                conversation = db.get(Conversation, conversation_id)
-                conversation.summary = new_summary
-                conversation.summarized_through = ids[split - 1]
-                db.commit()
-            summary = new_summary
-            turns = turns[split:]
-
-    return summary, turns[-MAX_UNSUMMARIZED_MESSAGES:]
 
 def relevant_glossary(message: str, history: List[Turn]) -> str:
     # Only include glossary terms that appear in the recent conversation.
@@ -276,14 +311,14 @@ def generate_answer_details(question: str, history: List[Turn], user_id: int, su
     messages.append({"role": "user", "content": question})
     response = client.chat.completions.create(
         model=MODEL,
-        max_tokens=800,
+        max_tokens=1500,
         messages=messages,
     )
     record_usage(user_id, response)
     usage = getattr(response, "usage", None)
     return {
         "answer": response.choices[0].message.content or "",
-        # "stop" means the reply finished; "length" means it hit the 800-token limit.
+        # "stop" means the reply finished; "length" means it hit the token limit.
         "finish_reason": response.choices[0].finish_reason,
         "total_tokens": int(getattr(usage, "total_tokens", 0) or 0) if usage else 0,
         "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0,
@@ -537,7 +572,8 @@ def ask(req: AskRequest, user_id: int = Depends(current_user_id)):
 
 
 @app.post("/api/chat")
-def api_chat(req: ChatRequest, user_id: int = Depends(current_user_id)):
+def api_chat(req: ChatRequest, background_tasks: BackgroundTasks,
+             user_id: int = Depends(current_user_id)):
     message = req.message.strip()
     if not message:
         return JSONResponse(status_code=422, content={"error": "Please enter a question."})
@@ -562,6 +598,7 @@ def api_chat(req: ChatRequest, user_id: int = Depends(current_user_id)):
                 return JSONResponse(status_code=404, content={"error": "Conversation not found."})
             conversation_id = conversation.id
 
+    truncated = False
     if canned is not None:
         reply = canned
         reply_tokens = 0
@@ -570,7 +607,10 @@ def api_chat(req: ChatRequest, user_id: int = Depends(current_user_id)):
             summary, history = (
                 load_context(conversation_id, user_id) if conversation_id is not None else ("", [])
             )
-            reply, reply_tokens = generate_answer(message, history, user_id, summary)
+            details = generate_answer_details(message, history, user_id, summary)
+            reply = details["answer"]
+            reply_tokens = details["total_tokens"]
+            truncated = details["finish_reason"] == "length"
         except Exception:
             logger.exception("OpenRouter chat request failed")
             return JSONResponse(
@@ -591,7 +631,15 @@ def api_chat(req: ChatRequest, user_id: int = Depends(current_user_id)):
         ])
         db.commit()
 
-    return {"reply": reply, "conversation_id": conversation_id, "tokens": reply_tokens}
+    # Fold older messages into the summary after the reply has been sent.
+    background_tasks.add_task(fold_summary, conversation_id, user_id)
+
+    return {
+        "reply": reply,
+        "conversation_id": conversation_id,
+        "tokens": reply_tokens,
+        "truncated": truncated,
+    }
 
 
 @app.post("/summarize")
@@ -612,7 +660,7 @@ def summarize(req: SummarizeRequest, user_id: int = Depends(current_user_id)):
         "anything the learner asked for or is still working on. Output only the summary."
     )
     response = client.chat.completions.create(
-        model=MODEL,
+        model=SUMMARY_MODEL,
         max_tokens=400,
         messages=[{"role": "user", "content": prompt}],
     )
